@@ -26,6 +26,11 @@ def _render_board(board: list[list[str | None]]) -> None:
         print("+" + "---+" * COLUMNS)
 
 
+def _render_scores(scores: dict[str, int | float]) -> None:
+    """Print the current match score by player role."""
+    print(f"Score: Player 1 {scores['player_1']} - {scores['player_2']} Player 2")
+
+
 def _receive_message(
     sock: socket.socket, buffer: bytes, pending: list[dict[str, Any]]
 ) -> tuple[dict[str, Any], bytes]:
@@ -84,10 +89,27 @@ def run_client(hostname: str, port: int, player_id: str) -> int:
                         print(f"{player['player_id']} plays {player['piece']}")
                     board = [[None for _ in range(COLUMNS)] for _ in range(6)]
                     current_turn = payload["active_player"]
+                    _render_scores(payload["scores"])
                     _render_board(board)
                 elif msg_type == "STATE_UPDATE":
                     board = message["payload"]["board"]
                     current_turn = message["payload"]["active_player"]
+                    _render_scores(message["payload"]["scores"])
+                    _render_board(board)
+                elif msg_type == "STATE_RESUME":
+                    payload = message["payload"]
+                    for player_role in ("player_1", "player_2"):
+                        player = payload[player_role]
+                        if player["player_id"] == player_id:
+                            role = player_role
+                            piece = player["piece"]
+                    if not role:
+                        print("[ERROR] Resume state does not include your player name.")
+                        return 1
+                    board = payload["board"]
+                    current_turn = payload["active_player"]
+                    print(f"\nGame resumed. You are {piece}.", flush=True)
+                    _render_scores(payload["scores"])
                     _render_board(board)
                 elif msg_type == "ERROR":
                     error = message["payload"]
@@ -96,6 +118,7 @@ def run_client(hostname: str, port: int, player_id: str) -> int:
                     payload = message["payload"]
                     board = payload["board"]
                     _render_board(board)
+                    _render_scores(payload["scores"])
                     winner = payload["winner"]
                     result = payload["result"]
                     if result == "DRAW":
@@ -116,6 +139,7 @@ def run_client(hostname: str, port: int, player_id: str) -> int:
                 if role and current_turn == role and msg_type in {
                     "GAME_START",
                     "STATE_UPDATE",
+                    "STATE_RESUME",
                     "ERROR",
                 }:
                     while True:

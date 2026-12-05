@@ -16,10 +16,11 @@ When a player intends to Quit or Forfeit a match intentionally, it sends a 'DISC
 
 ### Abrupt Termination and Network Drop Handling
 In the event that a client crashes or encounters a sudden network failure, the server handles the stream drop in the following ways:
-* **TCP 0-Byte EOF Detection:** In the server's primary communication loop, calling the network read function('recv()') will return and empty byte string(b'') if a client has closed its end of the socket connection. The server checks for something like len(data) == 0. if True, the server concludes the client has disconnected and moves states from PLAYER_TURN to GAME_OVER with the remaining player being the winner.
+* **TCP 0-Byte EOF Detection:** In the server's primary communication loop, `recv()` returns an empty byte string when a client closes its end of the socket. The server marks that player `TEMPORARILY_DISCONNECTED` and retains the match state during the reconnection grace period.
 * **Socket Error Excpetion Handling:** The network communications will be wrap all socket read and write call in a try-except layer to isolate OS socket exceptions:
   * 'ConnectionResetError': Caught when a client dropts abruptly or forced a hard termination (TCP RST)
   * 'BrokenPipeError': Caught when the server tries to send the STATE_UPDATE packet to a client that has already dropped connection
+* **Temporary Disconnect and Reconnection:** Abrupt disconnects mark the player `TEMPORARILY_DISCONNECTED`; the server retains the board, score, and active turn for 60 seconds. A `CONNECT` request using that player's alias resumes the existing game. The server sends `STATE_RESUME` with the current board, scores, active turn, and role assignments to both connected clients. If the player does not return within 60 seconds, the opponent wins by forfeit. Intentional `DISCONNECT` messages still forfeit immediately.
 
 ## Application Message Types
 
@@ -78,7 +79,11 @@ In the event that a client crashes or encounters a sudden network failure, the s
         "player_id": "Player_Name",
         "piece": "O"
     },
-    "active_player": "player_1"
+    "active_player": "player_1",
+    "scores": {
+      "player_1": 0,
+      "player_2": 0
+    }
   },
   "server_message": "Both players have connected. Starting game.",
   "timestamp": 1727000000
@@ -86,7 +91,7 @@ In the event that a client crashes or encounters a sudden network failure, the s
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type":"GAME_START","payload":{"player_1":{"player_id":"Player_Name","piece":"X"},"player_2": {"player_id":"Player_Name","piece":"O"},"active_player":"player_1"},"server_message":"Both players have connected. Starting game.","timestamp":1727000000}\n
+{"msg_type":"GAME_START","payload":{"player_1":{"player_id":"Player_Name","piece":"X"},"player_2": {"player_id":"Other_Player","piece":"O"},"active_player":"player_1","scores":{"player_1":0,"player_2":0}},"server_message":"Both players have connected. Starting game.","timestamp":1727000000}\n
 ```
 
 ## MOVE
@@ -128,15 +133,44 @@ In the event that a client crashes or encounters a sudden network failure, the s
         [],
         []
     ],
-    "active_player": "next player"
+    "active_player": "player_2",
+    "scores": {
+      "player_1": 0,
+      "player_2": 0
+    }
   },
   "timestamp": 1727000000
 }
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type":"STATE_UPDATE","payload":{"board":[[],[],[],[],[],[]],"active_player":"next player"},"timestamp":1727000000}\n
+{"msg_type":"STATE_UPDATE","payload":{"board":[[],[],[],[],[],[]],"active_player":"player_2","scores":{"player_1":0,"player_2":0}},"timestamp":1727000000}\n
 ```
+
+## STATE_RESUME
+**Direction:** Server -> Client
+
+**Purpose:** Restore a returning player to an active match and synchronize both clients.
+
+**Format:** JSON Schema
+```json
+{
+  "msg_type": "STATE_RESUME",
+  "payload": {
+    "board": [[], [], [], [], [], []],
+    "active_player": "player_1",
+    "scores": {
+      "player_1": 0,
+      "player_2": 0
+    },
+    "player_1": {"player_id": "Player_One", "piece": "X"},
+    "player_2": {"player_id": "Player_Two", "piece": "O"}
+  },
+  "timestamp": 1727000000
+}
+```
+
+Scores are match points: 0-0 while a game is in progress, 1-0 (or 0-1) for a win, and 0.5-0.5 for a draw.
 
 ## ERROR
 **Direction:** Server -> Client
@@ -193,6 +227,10 @@ In the event that a client crashes or encounters a sudden network failure, the s
     "result": "WIN/LOSS/DRAW",
     "winner": "Player_Name/None",
     "reason": "player beath other/won by forfeit",
+    "scores": {
+      "player_1": 1,
+      "player_2": 0
+    },
     "board": [
         [],
         [],
@@ -207,5 +245,5 @@ In the event that a client crashes or encounters a sudden network failure, the s
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type": "GAME_OVER","payload":{"result":"WIN/LOSS/DRAW","winner":"Player_Name/None","reason":"player beath other/won by forfeit","board":[[],[],[],[],[],[]]},"timestamp":1727000000}\n
+{"msg_type": "GAME_OVER","payload":{"result":"WIN/LOSS/DRAW","winner":"Player_Name/None","reason":"player beath other/won by forfeit","scores":{"player_1":1,"player_2":0},"board":[[],[],[],[],[],[]]},"timestamp":1727000000}\n
 ```
