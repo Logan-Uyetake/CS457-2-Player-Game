@@ -13,7 +13,9 @@ stateDiagram-v2
 
     PLAYER_TURN --> EVALUATE_MOVE : Active Player Sends Any Kind of MOVE
     
-    PLAYER_TURN --> GAME_OVER : Client Disconnect / Socket Exception (Opponent Forfeit Win)
+    PLAYER_TURN --> TEMPORARILY_DISCONNECTED : Abrupt client disconnect (60-second grace period)
+    TEMPORARILY_DISCONNECTED --> PLAYER_TURN : Player reconnects with same alias (STATE_RESUME)
+    TEMPORARILY_DISCONNECTED --> GAME_OVER : Reconnection grace period expires
 
     EVALUATE_MOVE --> PLAYER_TURN : Valid Move, Send STATE_UPDATE and Swap Active Player
     EVALUATE_MOVE --> PLAYER_TURN : Move Invalid / Out-of-Bounds / Out-of-Turn / Invalid Payload (Send ERROR to Player)
@@ -44,7 +46,11 @@ stateDiagram-v2
 * **Handling Logic:** 
   * If a 'MOVE' arrives from the correct active player, data passes immediately to 'EVALUATE_MOVE' for validation.
   * **Edge Case (Out-of-Turn Move):** If the inactive player attempts to transmit a 'MOVE' payload, the server intercepts it, rejects processing, generates an 'ERROR' message ('type_of_error: "out_of_turn"'), and replies only to that specific client while holding the current state layout the same.
-  * **Edge Case (Abrupt Disconnect):** If a client socket throws an explicit networking exception ('ConnectionResetError' / 'BrokenPipeError') or returns a '0-byte EOF' read flag during this listening state, the server aborts the turn loop immediately and forces a hard transition straight to 'GAME_OVER'.
+  * **Edge Case (Abrupt Disconnect):** If a client socket throws an explicit networking exception ('ConnectionResetError' / 'BrokenPipeError') or returns a '0-byte EOF' read flag, the server marks that player `TEMPORARILY_DISCONNECTED` and retains the board, scores, and active turn for 60 seconds. A reconnect using the same alias attaches the new socket and sends `STATE_RESUME` to both clients. If the grace period expires, the connected opponent wins by forfeit; an intentional `DISCONNECT` still ends the game immediately.
+
+### Temporary State: TEMPORARILY_DISCONNECTED
+* **Description:** The player socket has closed unexpectedly, but the game room and all match state remain available during the 60-second reconnection grace period.
+* **Handling Logic:** A `CONNECT` request with the disconnected player's alias replaces the old socket and broadcasts `STATE_RESUME` to all connected players. If the deadline expires first, the opponent wins by forfeit and the room is cleaned up.
 
 ### State 5: EVALUATE_MOVE
 * **Description:** The server uses the payload received from the active player to run internal processing calculations against the active grid coordinate map.

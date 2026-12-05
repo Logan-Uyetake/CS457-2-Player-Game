@@ -12,6 +12,9 @@ from gamestate import COLUMNS, GameState
 from protocol_handler import extract_messages, serialize_message
 
 
+RECONNECTION_GRACE_SECONDS = 60
+
+
 def _message(msg_type: str, **fields: Any) -> dict[str, Any]:
     """Build a protocol message with the current Unix timestamp."""
     return {"msg_type": msg_type, **fields, "timestamp": int(time.time())}
@@ -61,9 +64,13 @@ class Game:
         self.server = server
         self.players = {"player_1": player_1, "player_2": player_2}
         self.state = GameState()
+        self.scores: dict[str, int | float] = {"player_1": 0, "player_2": 0}
         # Match methods can call one another while holding this lock.
         self.lock = threading.RLock()
         self.finished = False
+        self.player_status = {"player_1": "CONNECTED", "player_2": "CONNECTED"}
+        self.disconnect_deadlines: dict[str, float] = {}
+        self.disconnect_timers: dict[str, threading.Timer] = {}
         player_1.role = "player_1"
         player_2.role = "player_2"
         player_1.game = self
@@ -89,6 +96,7 @@ class Game:
                                 "piece": "O",
                             },
                             "active_player": "player_1",
+                            "scores": self.scores.copy(),
                         },
                         server_message=f"Game started. You are {piece}.",
                     )
@@ -165,30 +173,118 @@ class Game:
                         payload={
                             "board": self.state.board,
                             "active_player": self.state.active_player,
+                            "scores": self.scores.copy(),
                         },
                     )
                 )
 
-    def disconnect(self, client: ClientConnection, reason: str) -> None:
-        """End the game with the connected opponent as winner, when applicable."""
+    def reconnect(self, client: ClientConnection, player_id: str) -> str:
+        """Attach a returning player before their reconnection grace period ends."""
         with self.lock:
             if self.finished:
+                return "finished"
+            role = next(
+                (
+                    player_role
+                    for player_role, player in self.players.items()
+                    if player.player_id == player_id
+                ),
+                None,
+            )
+            if role is None:
+                return "unknown_player"
+            if self.player_status[role] == "CONNECTED":
+                return "already_connected"
+            if time.monotonic() >= self.disconnect_deadlines[role]:
+                self._expire_player(role)
+                return "grace_period_expired"
+
+            old_client = self.players[role]
+            timer = self.disconnect_timers.pop(role, None)
+            if timer is not None:
+                timer.cancel()
+            client.player_id = player_id
+            client.role = role
+            client.game = self
+            self.players[role] = client
+            self.player_status[role] = "CONNECTED"
+            self.disconnect_deadlines.pop(role, None)
+            old_client.close()
+
+            self._broadcast(
+                _message(
+                    "STATE_RESUME",
+                    payload={
+                        "board": self.state.board,
+                        "active_player": self.state.active_player,
+                        "scores": self.scores.copy(),
+                        "player_1": {
+                            "player_id": self.players["player_1"].player_id,
+                            "piece": "X",
+                        },
+                        "player_2": {
+                            "player_id": self.players["player_2"].player_id,
+                            "piece": "O",
+                        },
+                    },
+                )
+            )
+            return "reconnected"
+
+    def disconnect(self, client: ClientConnection, reason: str) -> None:
+        """Forfeit deliberate departures and retain state after socket loss."""
+        with self.lock:
+            if self.finished or self.players.get(client.role) is not client:
+                return
+            if reason != "forfeit":
+                self.player_status[client.role] = "TEMPORARILY_DISCONNECTED"
+                if client.role in self.disconnect_timers:
+                    return
+                deadline = time.monotonic() + RECONNECTION_GRACE_SECONDS
+                self.disconnect_deadlines[client.role] = deadline
+                timer = threading.Timer(
+                    RECONNECTION_GRACE_SECONDS,
+                    self._expire_player,
+                    args=(client.role,),
+                )
+                timer.daemon = True
+                self.disconnect_timers[client.role] = timer
+                timer.start()
+                print(
+                    f"{client.player_id} disconnected; holding the game for "
+                    f"{RECONNECTION_GRACE_SECONDS} seconds.",
+                    flush=True,
+                )
                 return
             opponent = self.players[
                 "player_2" if client.role == "player_1" else "player_1"
             ]
-            if opponent.closed:
-                self.finished = True
-                self.server.game_finished(self)
-                return
             self._finish(
                 winner=opponent.player_id,
                 result="FORFEIT",
-                reason=(
-                    "opponent_disconnected"
-                    if reason != "forfeit"
-                    else "opponent_forfeit"
-                ),
+                reason="opponent_forfeit",
+            )
+
+    def _expire_player(self, role: str) -> None:
+        """End the match if a disconnected player does not return in time."""
+        with self.lock:
+            if self.finished or self.player_status[role] != "TEMPORARILY_DISCONNECTED":
+                return
+            remaining = self.disconnect_deadlines[role] - time.monotonic()
+            if remaining > 0:
+                timer = threading.Timer(
+                    remaining, self._expire_player, args=(role,)
+                )
+                timer.daemon = True
+                self.disconnect_timers[role] = timer
+                timer.start()
+                return
+            opponent_role = "player_2" if role == "player_1" else "player_1"
+            opponent = self.players[opponent_role]
+            self._finish(
+                winner=opponent.player_id,
+                result="FORFEIT",
+                reason="reconnection_timeout",
             )
 
     def _send_error(
@@ -221,6 +317,21 @@ class Game:
         if self.finished:
             return
         self.finished = True
+        if result == "DRAW":
+            self.scores = {"player_1": 0.5, "player_2": 0.5}
+        elif winner:
+            winner_role = next(
+                role
+                for role, player in self.players.items()
+                if player.player_id == winner
+            )
+            self.scores = {
+                "player_1": int(winner_role == "player_1"),
+                "player_2": int(winner_role == "player_2"),
+            }
+        for timer in self.disconnect_timers.values():
+            timer.cancel()
+        self.disconnect_timers.clear()
         self._broadcast(
             _message(
                 "GAME_OVER",
@@ -229,6 +340,7 @@ class Game:
                     "winner": winner,
                     "reason": reason,
                     "board": self.state.board,
+                    "scores": self.scores.copy(),
                 },
             )
         )
@@ -255,57 +367,85 @@ class GameServer:
 
     def register(self, client: ClientConnection, player_id: str) -> None:
         """Add a player to the waiting lobby or start a match."""
+        game_to_start: Game | None = None
         with self.lock:
-            if self.active_game is not None:
-                client.send(
-                    _message(
-                        "ERROR",
-                        payload={
-                            "type_of_error": "game_in_progress",
-                            "error_message": (
-                                "A game is already in progress. Try again later."
-                            ),
-                        },
+            active_game = self.active_game
+            if active_game is None:
+                if self.waiting_player is None:
+                    client.player_id = player_id
+                    self.waiting_player = client
+                    client.send(
+                        _message(
+                            "LOBBY_WAIT",
+                            server_message="Waiting for player 2 to connect...",
+                        )
                     )
-                )
-                client.close()
-                return
-            if self.waiting_player is None:
-                client.player_id = player_id
-                self.waiting_player = client
-                client.send(
-                    _message(
-                        "LOBBY_WAIT",
-                        server_message="Waiting for player 2 to connect...",
+                    print(f"{player_id} joined; waiting for player 2.", flush=True)
+                    return
+                if self.waiting_player.player_id == player_id:
+                    client.send(
+                        _message(
+                            "ERROR",
+                            payload={
+                                "type_of_error": "duplicate_player_id",
+                                "error_message": (
+                                    "Choose a player name different from Player 1."
+                                ),
+                            },
+                        )
                     )
-                )
-                print(f"{player_id} joined; waiting for player 2.", flush=True)
-                return
-            if self.waiting_player.player_id == player_id:
-                client.send(
-                    _message(
-                        "ERROR",
-                        payload={
-                            "type_of_error": "duplicate_player_id",
-                            "error_message": (
-                                "Choose a player name different from Player 1."
-                            ),
-                        },
-                    )
-                )
-                client.close()
-                return
+                    client.close()
+                    return
 
-            client.player_id = player_id
-            first = self.waiting_player
-            self.waiting_player = None
-            game = Game(self, first, client)
-            self.active_game = game
-            print(
-                f"Starting game: {first.player_id} (X) vs {player_id} (O).",
-                flush=True,
-            )
-        game.start()
+                client.player_id = player_id
+                first = self.waiting_player
+                self.waiting_player = None
+                game_to_start = Game(self, first, client)
+                self.active_game = game_to_start
+                print(
+                    f"Starting game: {first.player_id} (X) vs {player_id} (O).",
+                    flush=True,
+                )
+        if active_game is not None:
+            reconnect_result = active_game.reconnect(client, player_id)
+            if reconnect_result == "reconnected":
+                print(f"{player_id} reconnected to the active game.", flush=True)
+                return
+            errors = {
+                "already_connected": (
+                    "duplicate_player_id",
+                    "That player is already connected.",
+                ),
+                "grace_period_expired": (
+                    "reconnection_expired",
+                    "Your reconnection grace period has expired.",
+                ),
+                "unknown_player": (
+                    "game_in_progress",
+                    "A game is already in progress with different players.",
+                ),
+                "finished": (
+                    "game_in_progress",
+                    "A game is already in progress. Try again later.",
+                ),
+            }
+            error_type, error_text = errors[reconnect_result]
+            try:
+                client.send(
+                    _message(
+                        "ERROR",
+                        payload={
+                            "type_of_error": error_type,
+                            "error_message": error_text,
+                        },
+                    )
+                )
+            except OSError:
+                pass
+            client.close()
+            return
+        if game_to_start is not None:
+            game_to_start.start()
 
     def remove_waiting(self, client: ClientConnection) -> None:
         """Remove a disconnected client if it is still waiting for an opponent."""

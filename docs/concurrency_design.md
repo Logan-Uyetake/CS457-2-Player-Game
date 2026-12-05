@@ -7,8 +7,8 @@
 1. **Listening Socket Accept:** The main thread binds to the host IP and port, establishing a fresh socket for the client. It enters a loop executing `socket.accept()`. This call blocks until an incoming client attempts to make a connection.
 2. **Client Registration:** Once a socket connection is accepted, the main thread instantly hands the client socket descriptor over to a newly instantiated `threading.Thread()`. The thread is registered, named, and started (`thread.start()`), freeing the main thread to immediately return to its listening state for the next client.
 3. **Active Game Loop Servicing:** The spawned worker thread enters a persistent communication loop. It reads from the socket, passes data to the validation layers, mutates the shared game board if the move is legal and data is from the active player, and then broadcasts resulting gamestate changes to both clients. 
-4. **Client Socket Teardown:** If a client drops, sends a TCP FIN paylaod, or throws a socket exception (`ConnectionResetError`, `BrokenPipeError`), the loop breaks. The thread safely closes the socket descriptor via `socket.close()`.
-5. **Resource and Memory Purge:** The worker thread removes its client references from the global list, deletes match references to prevent memory leaks, and terminates cleanly.
+4. **Client Socket Teardown:** If a client drops unexpectedly or throws a socket exception (`ConnectionResetError`, `BrokenPipeError`), the thread closes its socket and marks the player `TEMPORARILY_DISCONNECTED`. The match state and player slot are retained for 60 seconds; a `CONNECT` request with the same alias replaces the socket.
+5. **Resource and Memory Purge:** A completed match releases its room and sockets. If the disconnected player reconnects before the grace period expires, the server sends `STATE_RESUME` to both clients; otherwise, the match ends by forfeit.
 
 
 
@@ -91,10 +91,17 @@ sequenceDiagram
         deactivate Server
     end
 
-    alt Client Disconnect / Socket Exception
+    alt Unexpected Client Disconnect / Socket Exception
         Client1--xServer: ConnectionResetError / BrokenPipeError
         activate Server
-        Note over Server: Force Transition to GAME_OVER
+        Note over Server: Preserve game state for 60 seconds
+        alt Player reconnects in time
+            Client1->>Server: CONNECT (same player alias)
+            Server->>Client1: STATE_RESUME
+            Server->>Client2: STATE_RESUME
+        else Grace period expires
+            Note over Server: Opponent wins by forfeit
+        end
         deactivate Server
     end
 
