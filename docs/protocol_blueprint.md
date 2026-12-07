@@ -1,9 +1,12 @@
 ## Application Protocol Blueprint
 
-## 1. TCP Stream Packer Framing and Boundary Handling
+## 1. TCP Stream Framing and Boundary Handling
 **Framing Mechanism:** Newline-delimited (`\n`) JSON payloads
 
-**Receiver Extraction Logic:** Read incoming message(could be one or multiple packets strung together) from network socket and scan for the Newline delimiter('\n'). If a Newline is detected, split the chunk at that index. Decode with UTF-8 and pass it to JSON for deserialization.
+**Receiver Extraction Logic:** The receiver appends bytes from `recv()` to its
+buffer and extracts every complete newline-framed JSON message. Any trailing
+bytes without a newline remain buffered until the next socket read. Each
+complete frame is decoded as UTF-8, parsed as JSON, and schema-validated.
 
 **Wire Byte Stream Example:** (Back-to-Back Messages)
 ```json
@@ -12,15 +15,10 @@
 
 ## 2. Connection Termination and Socket Lifecycle Management
 ### Graceful Application Disconnection
-When a player intends to Quit or Forfeit a match intentionally, it sends a 'DISCONNECT' packet over the wire to the server. Once received, the server finalizes the game and adjusts the victory parameters for the opponent, then the server initiates a TCP FIN teardown handshake and closes down the players socket.
+When a player intentionally quits, the client sends `DISCONNECT`. The server immediately ends the game as a forfeit, sends `GAME_OVER` to both players, and closes the game sockets.
 
 ### Abrupt Termination and Network Drop Handling
-In the event that a client crashes or encounters a sudden network failure, the server handles the stream drop in the following ways:
-* **TCP 0-Byte EOF Detection:** In the server's primary communication loop, `recv()` returns an empty byte string when a client closes its end of the socket. The server marks that player `TEMPORARILY_DISCONNECTED` and retains the match state during the reconnection grace period.
-* **Socket Error Excpetion Handling:** The network communications will be wrap all socket read and write call in a try-except layer to isolate OS socket exceptions:
-  * 'ConnectionResetError': Caught when a client dropts abruptly or forced a hard termination (TCP RST)
-  * 'BrokenPipeError': Caught when the server tries to send the STATE_UPDATE packet to a client that has already dropped connection
-* **Temporary Disconnect and Reconnection:** Abrupt disconnects mark the player `TEMPORARILY_DISCONNECTED`; the server retains the board, score, and active turn for 60 seconds. A `CONNECT` request using that player's alias resumes the existing game. The server sends `STATE_RESUME` with the current board, scores, active turn, and role assignments to both connected clients. If the player does not return within 60 seconds, the opponent wins by forfeit. Intentional `DISCONNECT` messages still forfeit immediately.
+During an active game, `recv()` returning an empty byte string or a socket error marks that player `TEMPORARILY_DISCONNECTED`. The server retains the board, scores, active turn, and player slot for 60 seconds. A new `CONNECT` using the same alias attaches the new socket and sends `STATE_RESUME` to both player slots. If the player does not return before the deadline, the opponent wins by forfeit. A disconnect while waiting in the lobby removes that waiting player; no game state exists to resume.
 
 ## Application Message Types
 
@@ -72,11 +70,11 @@ In the event that a client crashes or encounters a sudden network failure, the s
   "msg_type": "GAME_START",
   "payload": {
     "player_1": {
-        "player_id": "Player_Name",
+        "player_id": "Player_One",
         "piece": "X"
     },
     "player_2": {
-        "player_id": "Player_Name",
+        "player_id": "Player_Two",
         "piece": "O"
     },
     "active_player": "player_1",
@@ -85,19 +83,19 @@ In the event that a client crashes or encounters a sudden network failure, the s
       "player_2": 0
     }
   },
-  "server_message": "Both players have connected. Starting game.",
+  "server_message": "Game started. You are X.",
   "timestamp": 1727000000
 }
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type":"GAME_START","payload":{"player_1":{"player_id":"Player_Name","piece":"X"},"player_2": {"player_id":"Other_Player","piece":"O"},"active_player":"player_1","scores":{"player_1":0,"player_2":0}},"server_message":"Both players have connected. Starting game.","timestamp":1727000000}\n
+{"msg_type":"GAME_START","payload":{"player_1":{"player_id":"Player_Name","piece":"X"},"player_2": {"player_id":"Other_Player","piece":"O"},"active_player":"player_1","scores":{"player_1":0,"player_2":0}},"server_message":"Game started. You are X.","timestamp":1727000000}\n
 ```
 
 ## MOVE
 **Direction:** Client -> Server
 
-**Purpose:** Active player submits move coordinates or answer selection.
+**Purpose:** The active player submits the column where they want to drop a piece.
 
 **Format:** JSON Schema
 ```json
@@ -110,6 +108,7 @@ In the event that a client crashes or encounters a sudden network failure, the s
   "timestamp": 1727000000
 }
 ```
+
 **Wire Stream Example:**
 ```json
 {"msg_type":"MOVE","player_id":"Player_Name","payload":{"column":0},"timestamp":1727000000}\n
@@ -126,12 +125,12 @@ In the event that a client crashes or encounters a sudden network failure, the s
   "msg_type": "STATE_UPDATE",
   "payload": {
     "board": [
-        [],
-        [],
-        [],
-        [],
-        [],
-        []
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, "X", null, null, null]
     ],
     "active_player": "player_2",
     "scores": {
@@ -144,7 +143,7 @@ In the event that a client crashes or encounters a sudden network failure, the s
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type":"STATE_UPDATE","payload":{"board":[[],[],[],[],[],[]],"active_player":"player_2","scores":{"player_1":0,"player_2":0}},"timestamp":1727000000}\n
+{"msg_type":"STATE_UPDATE","payload":{"board":[[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,"X",null,null,null]],"active_player":"player_2","scores":{"player_1":0,"player_2":0}},"timestamp":1727000000}\n
 ```
 
 ## STATE_RESUME
@@ -157,8 +156,15 @@ In the event that a client crashes or encounters a sudden network failure, the s
 {
   "msg_type": "STATE_RESUME",
   "payload": {
-    "board": [[], [], [], [], [], []],
-    "active_player": "player_1",
+    "board": [
+      [null, null, null, null, null, null, null],
+      [null, null, null, null, null, null, null],
+      [null, null, null, null, null, null, null],
+      [null, null, null, null, null, null, null],
+      [null, null, null, null, null, null, null],
+      [null, null, null, "X", null, null, null]
+    ],
+    "active_player": "player_2",
     "scores": {
       "player_1": 0,
       "player_2": 0
@@ -170,7 +176,7 @@ In the event that a client crashes or encounters a sudden network failure, the s
 }
 ```
 
-Scores are match points: 0-0 while a game is in progress, 1-0 (or 0-1) for a win, and 0.5-0.5 for a draw.
+Scores are match points: 0-0 while a game is in progress, 1-0 (or 0-1) for a win or forfeit, and 0.5-0.5 for a draw.
 
 ## ERROR
 **Direction:** Server -> Client
@@ -204,14 +210,14 @@ Scores are match points: 0-0 while a game is in progress, 1-0 (or 0-1) for a win
   "msg_type": "DISCONNECT",
   "player_id": "Player_Name",
   "payload": {
-    "reason": "quit/intentional depart"
+    "reason": "quit"
   },
   "timestamp": 1727000000
 }
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type":"DISCONNECT","player_id":"Player_Name","payload":{"reason":"quit/intentional depart"},"timestamp":1727000000}\n
+{"msg_type":"DISCONNECT","player_id":"Player_Name","payload":{"reason":"quit"},"timestamp":1727000000}\n
 ```
 
 ## GAME_OVER
@@ -219,25 +225,30 @@ Scores are match points: 0-0 while a game is in progress, 1-0 (or 0-1) for a win
 
 **Purpose:** Server broadcasts final game outcome (Winner / Draw / Forfeit) and final scores.
 
+`result` is `WIN`, `DRAW`, or `FORFEIT`. `winner` is the winning player's ID
+or an empty string for a draw. The `reason` is `connect_four`, `board_full`,
+`opponent_forfeit`, or `reconnection_timeout`. Scores are keyed by role and
+represent the final match points.
+
 **Format:** JSON Schema
 ```json
 {
   "msg_type": "GAME_OVER",
   "payload": {
-    "result": "WIN/LOSS/DRAW",
-    "winner": "Player_Name/None",
-    "reason": "player beath other/won by forfeit",
+    "result": "FORFEIT",
+    "winner": "Player_Two",
+    "reason": "reconnection_timeout",
     "scores": {
-      "player_1": 1,
-      "player_2": 0
+      "player_1": 0,
+      "player_2": 1
     },
     "board": [
-        [],
-        [],
-        [],
-        [],
-        [],
-        []
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null],
+        [null, null, null, null, null, null, null]
     ]
   },
   "timestamp": 1727000000
@@ -245,5 +256,5 @@ Scores are match points: 0-0 while a game is in progress, 1-0 (or 0-1) for a win
 ```
 **Wire Stream Example:**
 ```json
-{"msg_type": "GAME_OVER","payload":{"result":"WIN/LOSS/DRAW","winner":"Player_Name/None","reason":"player beath other/won by forfeit","scores":{"player_1":1,"player_2":0},"board":[[],[],[],[],[],[]]},"timestamp":1727000000}\n
+{"msg_type": "GAME_OVER","payload":{"result":"FORFEIT","winner":"Player_Two","reason":"reconnection_timeout","scores":{"player_1":0,"player_2":1},"board":[[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null],[null,null,null,null,null,null,null]]},"timestamp":1727000000}\n
 ```
