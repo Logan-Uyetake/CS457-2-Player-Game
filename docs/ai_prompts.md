@@ -4,7 +4,7 @@ You MUST strictly adhere to the following specification rules derived from our b
 
 1. Data Format & Framing Rules
 - Continuous Stream Framing: All data over the wire is UTF-8 encoded text strings wrapped in JSON objects. Every discrete packet emitted must terminate with a single newline character ("\n").
-- Message Slicing Logic: Write a function `extract_messages(buffer_bytes)` that takes a mutable byte buffer, scans for all instances of `\n` (0x0A), slices out the complete JSON segments, decodes them to UTF-8, passes them to a validation function, and returns a list of verified dictionaries along with any remaining trailing unparsed bytes.
+- Message Slicing Logic: Write a function `extract_messages(buffer_bytes)` that accepts bytes or bytearray, scans for all instances of `\n` (0x0A), slices out the complete JSON segments, decodes them to UTF-8, passes them to a validation function, and returns a list of verified dictionaries along with any remaining trailing unparsed bytes.
 
 2. Message Architecture Constraints (9 Approved Types)
 Write a validation function `validate_schema(msg_dict)` that raises a strict `ValueError` if a parsed message contains unexpected keys, data type mismatches, or fails any of these literal constraints:
@@ -37,7 +37,7 @@ Write a validation function `validate_schema(msg_dict)` that raises a strict `Va
    - Keys: msg_type (string literal "GAME_OVER"), payload (object), timestamp (integer).
    - payload Object Keys: result (string), winner (string), reason (string), board (list of lists), scores (object).
 
-Scores have exactly two numeric keys: player_1 and player_2. They are 0-0 during play, 1-0 (or 0-1) for a win, and 0.5-0.5 for a draw.
+Scores have exactly two numeric keys: player_1 and player_2. They are 0-0 during play, 1-0 (or 0-1) for a win or forfeit, and 0.5-0.5 for a draw.
 
 Output Format:
 Provide only valid, syntactically correct Python code containing the serializer, stream extractor, and the schema validator.
